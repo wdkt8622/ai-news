@@ -19,6 +19,7 @@ tiktoken = "^0.5.1"
 python-dotenv = "^1.0.1"
 feedparser = "^6.0.11"
 openai = "^1.30.3"
+mistune = ">=3.3.4,<4"
 
 
 [build-system]
