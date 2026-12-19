@@ -1,0 +1,95 @@
+name: CI failure issue
+"on":
+  workflow_run:
+    workflows: ["News Summary"]
+    types: [completed]
+
+permissions:
+  issues: write
+  actions: read
+
+concurrency:
+  group: ci-failure-issue
+  queue: max
+
+jobs:
+  report:
+    if: github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Do not check out code or copy logs from the triggering run.
+      - name: Record failures and close recovered issues
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import itertools
+          import json
+          import os
+          import re
+          import subprocess
+
+          with open(os.environ["GITHUB_EVENT_PATH"]) as event:
+              run = json.load(event)["workflow_run"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          title = "[CI] ワークフロー失敗"
+          bot = "github-actions[bot]"
+          attempt = run["run_attempt"]
+          number = run["run_number"]
+          marker = f"<!-- ci-failure {run['id']} {number} {attempt} -->"
+
+
+          def api(path, **fields):
+              args = ["gh", "api", f"repos/{repo}/{path}"]
+              if fields:
+                  args += ["--input", "-", "--method", "PATCH" if "state" in fields else "POST"]
+              return json.loads(subprocess.check_output(args, input=json.dumps(fields).encode() if fields else None))
+
+
+          def pages(path, field=None):
+              for page in itertools.count(1):
+                  data = api(f"{path}?per_page=100&page={page}")
+                  items = data[field] if field else data
+                  yield from items
+                  if len(items) < 100:
+                      break
+
+
+          def report():
+              lines = [marker, "### News Summary 失敗",
+                       f"- 実行元 `{run['event']}` / `{run['head_branch']}`",
+                       f"- コミット `{run['head_sha']}`",
+                       f"- [実行 #{number} (attempt {attempt})]({run['html_url']}/attempts/{attempt})"]
+              try:
+                  for job in pages(f"actions/runs/{run['id']}/attempts/{attempt}/jobs", "jobs"):
+                      if job["conclusion"] in ("failure", "timed_out", "startup_failure"):
+                          steps = [s["name"] for s in job.get("steps") or []
+                                   if s["conclusion"] in ("failure", "timed_out")]
+                          lines.append(f"- 失敗ジョブ `{job['name']}` / ステップ `{', '.join(steps) or '不明'}`")
+              except subprocess.CalledProcessError:
+                  lines.append("ジョブ一覧を取得できませんでした。実行リンクを確認してください。")
+              return "\n".join(lines)
+
+
+          # The issues endpoint lists open items by default, including pull requests.
+          issue = next((i for i in pages("issues") if "pull_request" not in i
+                        and i["title"] == title and i["user"]["login"] == bot), None)
+          if not issue:
+              if run["conclusion"] == "failure":
+                  api("issues", title=title, body=report())
+          else:
+              path = f"issues/{issue['number']}"
+              entries = itertools.chain([issue], pages(path + "/comments"))
+              failures = []
+              for item in entries:
+                  if item["user"]["login"] == bot:
+                      match = re.match(r"<!-- ci-failure (\d+) (\d+) (\d+) -->", item["body"] or "")
+                      if match:
+                          failures.append(tuple(map(int, match.groups())))
+              if run["conclusion"] == "failure":
+                  if not any(run_id == run["id"] for run_id, _, _ in failures):
+                      api(path + "/comments", body=report())
+              # A delayed success must not close a newer failure.
+              elif failures and all((n, a) < (number, attempt) for _, n, a in failures):
+                  api(path, state="closed", state_reason="completed")
